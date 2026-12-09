@@ -892,8 +892,13 @@ class _Batch(object):
 # Library
 # ---------------------------------------------------------------------------
 
+# Imported late (after the module-level helpers and data types above are
+# defined) because revisions.py imports library helpers lazily and the
+# revision mixin only needs the host class at subclass definition time.
+from versioned_whoosh.revisions import RevisionMixin  # noqa: E402
 
-class Library(DispatchMixin, object):
+
+class Library(RevisionMixin, DispatchMixin, object):
     """The single logical entry point of the versioned document library.
 
     Use :meth:`create` to start a new empty library, :meth:`adopt` to take
@@ -903,7 +908,10 @@ class Library(DispatchMixin, object):
     In addition to ordinary batch commits, read views, rule-version
     switches and mirror subscriptions, the library supports editing-rights
     dispatch (:meth:`assign`) and credentialed crew submissions
-    (:meth:`submit_updates`); see :mod:`versioned_whoosh.dispatch`.
+    (:meth:`submit_updates`); see :mod:`versioned_whoosh.dispatch`.  It
+    also supports named revision drafts (:meth:`create_revision`,
+    :meth:`RevisionDraft.open_view`, :meth:`publish_revision`); see
+    :mod:`versioned_whoosh.revisions`.
     """
 
     # -- construction ------------------------------------------------------
@@ -1864,6 +1872,12 @@ class Library(DispatchMixin, object):
                     shutil.rmtree(path, ignore_errors=True)
 
         self._recover_subscriptions(records)
+
+        # Reconcile named revision drafts: replay draft edit logs, rebuild
+        # damaged draft indexes from their baselines and resolve any
+        # publication intent against the surviving WAL token batches.  Must
+        # run while the pre-truncation WAL records are available.
+        self._recover_revisions(records)
 
         # The forward replay above (on top of the loaded snapshot) is the
         # source of truth for credentials, ownership and idempotency; persist
