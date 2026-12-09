@@ -44,6 +44,18 @@ from whoosh import index as windex
 from whoosh import query as wquery
 from whoosh.fields import ID, TEXT, Schema
 
+from versioned_whoosh.dispatch import (
+    REC_ASSIGN,
+    Credential,
+    DispatchError,
+    DispatchMixin,
+    EditOwnershipError,
+    RequestConflictError,
+    SubmissionResult,
+    UnknownCredentialError,
+    UnknownManualError,
+)
+
 __all__ = [
     "Library",
     "View",
@@ -55,11 +67,18 @@ __all__ = [
     "Document",
     "Change",
     "Batch",
+    "Credential",
+    "SubmissionResult",
     "LibraryError",
     "NotInitializedError",
     "AlreadyOpenError",
     "ClosedError",
     "CorruptionError",
+    "DispatchError",
+    "UnknownManualError",
+    "UnknownCredentialError",
+    "EditOwnershipError",
+    "RequestConflictError",
     "PHASE_BEGAN",
     "PHASE_REINDEXED",
     "PHASE_CAUGHT_UP",
@@ -346,6 +365,10 @@ def _read_wal(path):
             "batch": ("seq", "gen", "ops"),
             "switch_begin": ("seq", "new_gen", "version"),
             "switch_commit": ("seq", "new_gen", "version"),
+            # A credentialed submission is a "batch" record carrying the
+            # extra credential/request fields below; "assign" records only
+            # move editing rights and never change document content.
+            "assign": ("seq", "dispatch_seq", "credential_id", "crew", "manual_ids"),
         }.get(rec["type"])
         if required is None or any(k not in rec for k in required):
             raise CorruptionError(
@@ -870,12 +893,17 @@ class _Batch(object):
 # ---------------------------------------------------------------------------
 
 
-class Library(object):
+class Library(DispatchMixin, object):
     """The single logical entry point of the versioned document library.
 
     Use :meth:`create` to start a new empty library, :meth:`adopt` to take
     over an existing Whoosh index directory, and :meth:`open` to reopen a
     library (reopening also performs crash recovery).
+
+    In addition to ordinary batch commits, read views, rule-version
+    switches and mirror subscriptions, the library supports editing-rights
+    dispatch (:meth:`assign`) and credentialed crew submissions
+    (:meth:`submit_updates`); see :mod:`versioned_whoosh.dispatch`.
     """
 
     # -- construction ------------------------------------------------------
@@ -890,10 +918,14 @@ class Library(object):
         self._wal_fd = None
         self._meta = None
         self._lock_fd = None
+        # Editing-rights dispatch state (credentials, ownership, request
+        # idempotency).  Initialized before recovery so WAL replay can apply
+        # assign records and credentialed batches as it encounters them.
+        self._dispatch_init()
         # Optional fault-injection hook for tests: called with a phase name
         # inside commit/switch critical sections (e.g. "batch_wal_written",
-        # "switch_commit_written").  A test may raise or kill the process
-        # here to simulate a crash at a precise point.
+        # "switch_commit_written", "assign_wal_written").  A test may raise
+        # or kill the process here to simulate a crash at a precise point.
         self._test_hook = None
         self._recover()
 
@@ -1211,12 +1243,17 @@ class Library(object):
     # -- writes --------------------------------------------------------------
 
     def commit(self, ops):
-        """Commit one batch of document operations.
+        """Commit one batch of document operations through the ordinary entry.
 
         *ops* is an iterable of :class:`Op` objects or plain tuples:
         ``("add", doc_id, body)``, ``("update", doc_id, body)`` and
         ``("delete", doc_id)``.  The whole batch becomes visible to new
         views atomically.  Returns the commit sequence number.
+
+        Manuals currently locked by a dispatch cannot be changed this way:
+        they must be edited with the holding credential via
+        :meth:`submit_updates`.  Manuals not under any dispatch keep using
+        these ordinary operations exactly as before.
         """
 
         norm_ops = _normalize_ops(ops)
@@ -1224,33 +1261,58 @@ class Library(object):
             self._check_open()
             if not norm_ops:
                 return self._meta["seq"]
-            meta = self._meta
-            seq = meta["seq"] + 1
-            # Consume the sequence number immediately: even if this commit
-            # fails partway, later commits use higher numbers, so the WAL
-            # always replays as one clean prefix of the commit order.
-            meta["seq"] = seq
-            self._wal_append(
-                {"type": "batch", "seq": seq, "gen": meta["gen"], "ops": norm_ops}
+            self._guard_ordinary_write(norm_ops)
+            return self._commit_locked(
+                {"type": "batch",
+                 "seq": self._meta["seq"] + 1,
+                 "gen": self._meta["gen"],
+                 "ops": norm_ops}
             )
-            # Persist the change into the durable subscription journal
-            # before the index write: a crash between the two leaves the
-            # journal entry recoverable from the WAL on reopen, while a
-            # batch missing here could never be delivered to a mirror.
-            self._journal_append(seq, norm_ops)
-            if self._test_hook is not None:
-                self._test_hook("batch_wal_written")
-            _write_to_index(
-                self._ix,
-                lambda w: _apply_normalized(
-                    w, meta["id_field"], meta["body_field"], norm_ops
-                ),
-            )
-            _fsync_dir(self._gen_dir())
-            if self._switch is not None:
-                self._switch["queue"].append(norm_ops)
-            self._write_meta()
-            return seq
+
+    def _commit_locked(self, record):
+        """Durably apply one fully built batch WAL *record*.
+
+        The caller already holds :attr:`_lock` (and, for credentialed
+        submissions, has verified ownership).  The record is written first
+        and fsynced; everything derived from it -- the mirror journal, the
+        Whoosh index, dispatch idempotency state and meta -- then follows in
+        that order, so recovery always reconstructs one consistent commit.
+        Returns the record's sequence number.
+        """
+
+        meta = self._meta
+        seq = record["seq"]
+        norm_ops = record["ops"]
+        # Consume the sequence number immediately: even if this commit
+        # fails partway, later commits use higher numbers, so the WAL
+        # always replays as one clean prefix of the commit order.
+        meta["seq"] = seq
+        self._wal_append(record)
+        # Persist the change into the durable subscription journal
+        # before the index write: a crash between the two leaves the
+        # journal entry recoverable from the WAL on reopen, while a
+        # batch missing here could never be delivered to a mirror.
+        self._journal_append(seq, norm_ops)
+        if self._test_hook is not None:
+            self._test_hook("batch_wal_written")
+        _write_to_index(
+            self._ix,
+            lambda w: _apply_normalized(
+                w, meta["id_field"], meta["body_field"], norm_ops
+            ),
+        )
+        _fsync_dir(self._gen_dir())
+        if self._switch is not None:
+            self._switch["queue"].append(norm_ops)
+        # A credentialed batch also makes its request idempotent from now
+        # on.  This stays in the same critical section and is captured by
+        # the dispatch snapshot written just below / on the next checkpoint,
+        # while the WAL record alone is enough to restore it on recovery.
+        if "credential_id" in record:
+            self._dispatch_apply_submit_record(record)
+            self._dispatch_write_snapshot()
+        self._write_meta()
+        return seq
 
     def add(self, doc_id, body):
         """Commit a single-document add (upsert)."""
@@ -1597,6 +1659,11 @@ class Library(object):
                     os.fsync(dirfd)
                 finally:
                     os.close(dirfd)
+            # The dispatch snapshot must be durable before the WAL records
+            # that carry assigns and credentialed requests are dropped, so a
+            # crash after the truncation still restores every credential,
+            # ownership mapping and idempotent request.
+            self._dispatch_write_snapshot()
             os.ftruncate(self._wal_fd, 0)
             os.fsync(self._wal_fd)
 
@@ -1677,6 +1744,11 @@ class Library(object):
             with open(wal_path, "r+b") as f:
                 f.truncate(valid_len)
 
+        # Start dispatch recovery from the durable snapshot (this is all that
+        # remains after a checkpoint truncated the WAL), then let the surviving
+        # WAL replay below overwrite/extend it with anything newer.
+        self._dispatch_load_snapshot()
+
         meta = self._meta
 
         # Work out which generation directories the WAL still refers to, so
@@ -1697,6 +1769,9 @@ class Library(object):
                 shutil.rmtree(path, ignore_errors=True)
 
         # Replay: batches not yet reflected in meta, then switch commits.
+        # Dispatch records ("assign" and credentialed batches) are applied in
+        # the same forward pass, so recovered editing rights and idempotency
+        # state correspond to exactly the recovered commit order.
         changed = False
         for rec in records:
             rtype = rec["type"]
@@ -1717,6 +1792,16 @@ class Library(object):
                     )
                     meta["seq"] = rec["seq"]
                     changed = True
+                # Restore request idempotency for every surviving
+                # credentialed batch, including ones already reflected in
+                # meta (their request must stay replayable after this open).
+                if "credential_id" in rec:
+                    self._dispatch_apply_submit_record(rec)
+            elif rtype == REC_ASSIGN:
+                # A surviving assign record is a confirmed dispatch even if
+                # its snapshot write was lost; replay rebuilds ownership.
+                self._dispatch_apply_assign_record(rec)
+                changed = True
             elif rtype == "switch_commit":
                 new_gen = rec["new_gen"]
                 if new_gen != meta["gen"] and rec["seq"] >= meta["seq"]:
@@ -1735,7 +1820,13 @@ class Library(object):
         # here can always be repaired by the WAL on the next open.
         if changed:
             self._write_meta()
+            self._dispatch_write_snapshot()
             _fsync_dir(os.path.join(root, GEN_DIR_PREFIX + str(meta["gen"])))
+        elif not os.path.exists(self._dispatch_state_path()):
+            # No replay changed anything, but an older library may never have
+            # written a dispatch snapshot; create an empty one so the state
+            # file always matches the recovered maps.
+            self._dispatch_write_snapshot()
 
         # Delete generations that are no longer current.
         current_dir_name = GEN_DIR_PREFIX + str(meta["gen"])
@@ -1773,6 +1864,12 @@ class Library(object):
                     shutil.rmtree(path, ignore_errors=True)
 
         self._recover_subscriptions(records)
+
+        # The forward replay above (on top of the loaded snapshot) is the
+        # source of truth for credentials, ownership and idempotency; persist
+        # those rebuilt maps as the dispatch snapshot before dropping the WAL
+        # records that describe them.
+        self._dispatch_write_snapshot()
 
         # The WAL is now fully reflected in meta; start it afresh.
         self._wal_fd = os.open(wal_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)

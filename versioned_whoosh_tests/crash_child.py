@@ -142,6 +142,82 @@ def main():
         os.makedirs(os.path.join(ROOT, "subscriptions", "snap_deadbeef_station"))
         os._exit(1)
 
+    elif MODE == "assign_then_crash":
+        # Dispatch two manuals, then die without closing.  The confirmed
+        # dispatch (editing rights + credential) must survive reopening.
+        lib = Library.create(ROOT, StandardAnalyzer(), version="v1-split")
+        lib.add("a", "alpha meter")
+        lib.add("b", "bravo meter")
+        cred = lib.assign(["a", "b"], "night-crew")
+        with open(os.path.join(ROOT, "expected_cred.txt"), "w") as f:
+            f.write(cred.credential_id)
+        os._exit(1)
+
+    elif MODE == "assign_wal_only_crash":
+        # Die right after the assign WAL record is written but before the
+        # dispatch snapshot is updated: recovery must rebuild ownership from
+        # the WAL so the dispatch still takes effect.
+        lib = Library.create(ROOT, StandardAnalyzer(), version="v1-split")
+        lib.add("a", "alpha meter")
+        lib.add("b", "bravo meter")
+        # The first dispatch always gets this id; record it before the hook
+        # kills the process inside assign().
+        with open(os.path.join(ROOT, "expected_cred.txt"), "w") as f:
+            f.write("cred-000001")
+
+        def hook(phase):
+            if phase == "assign_wal_written":
+                os._exit(1)
+
+        lib._test_hook = hook
+        lib.assign(["a", "b"], "night-crew")
+        os._exit(0)  # not reached
+
+    elif MODE == "submit_wal_only_crash":
+        # Die after a credentialed batch's WAL record is written but before
+        # the index/meta commit: the whole submission must take effect on
+        # reopen (bodies plus the idempotent request), and the mirror must
+        # receive exactly that one batch.
+        lib = Library.create(ROOT, StandardAnalyzer(), version="v1-split")
+        lib.add("a", "alpha meter")
+        lib.add("b", "bravo meter")
+        sub = lib.subscribe("mirror")
+        sub.confirm_initial()
+        cred = lib.assign(["a", "b"], "night-crew")
+
+        def hook(phase):
+            if phase == "batch_wal_written":
+                os._exit(1)
+
+        lib._test_hook = hook
+        lib.submit_updates(
+            cred,
+            "req-1",
+            [("a", "alpha revised meter"), ("b", "bravo revised meter")],
+        )
+        os._exit(0)  # not reached
+
+    elif MODE == "dispatch_interleave_crash":
+        # Interleave dispatches and credentialed submissions, then die hard.
+        # Everything confirmed before the exit must come back as one
+        # consistent commit order; the last, unacknowledged submission may be
+        # present in full or absent but never half-applied.
+        lib = Library.create(ROOT, StandardAnalyzer(), version="v1-split")
+        lib.add("a", "a0 meter")
+        lib.add("b", "b0 meter")
+        sub = lib.subscribe("mirror")
+        sub.confirm_initial()
+        cred1 = lib.assign(["a", "b"], "night-crew")
+        lib.submit_updates(cred1, "r1", [("a", "a1 meter")])
+        cred2 = lib.assign(["a"], "day-crew")
+        lib.submit_updates(cred2, "d1", [("a", "a2 meter")])
+        with open(os.path.join(ROOT, "expected_cred1.txt"), "w") as f:
+            f.write(cred1.credential_id)
+        with open(os.path.join(ROOT, "expected_cred2.txt"), "w") as f:
+            f.write(cred2.credential_id)
+        lib.submit_updates(cred2, "d2", [("a", "a3 meter")])
+        os._exit(1)
+
     else:
         raise SystemExit("unknown mode %r" % MODE)
 
