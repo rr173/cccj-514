@@ -17,7 +17,7 @@
 import types
 from array import array
 from struct import Struct
-from whoosh.support import unicode
+from whoosh.compat import text_type as unicode
 
 from whoosh.writing import PostingWriter
 from whoosh.matching import Matcher, ReadTooFar

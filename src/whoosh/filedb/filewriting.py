@@ -16,7 +16,7 @@
 
 from collections import defaultdict
 from marshal import dumps
-from build.lib.whoosh.support import unicode
+from whoosh.compat import text_type as unicode
 
 from whoosh.fields import UnknownFieldError
 from whoosh.filedb.fileindex import SegmentDeletionMixin, Segment, SegmentSet
