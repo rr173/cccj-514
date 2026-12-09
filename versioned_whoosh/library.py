@@ -47,9 +47,14 @@ from whoosh.fields import ID, TEXT, Schema
 __all__ = [
     "Library",
     "View",
+    "Subscription",
     "Op",
     "Hit",
     "SearchResult",
+    "InitialListing",
+    "Document",
+    "Change",
+    "Batch",
     "LibraryError",
     "NotInitializedError",
     "AlreadyOpenError",
@@ -70,6 +75,19 @@ WAL_FILENAME = "wal.log"
 LOCK_FILENAME = "library.lock"
 SNAPSHOTS_DIRNAME = "snapshots"
 GEN_DIR_PREFIX = "gen_"
+
+# Named subscriptions (mirror feeds) live under this directory.
+SUBSCRIPTIONS_DIRNAME = "subscriptions"
+# Durable per-commit change batches that lagging subscriptions may still
+# need to fetch.  Each non-empty commit gets exactly one journal file.
+JOURNAL_DIRNAME = "change_journal"
+JOURNAL_FILE_PREFIX = "batch_"
+JOURNAL_FILE_SUFFIX = ".json"
+# 20 digits cover every sequence number that fits in 64 bits and keep the
+# journal files sorted in commit order by filename.
+JOURNAL_SEQ_WIDTH = 20
+SUBSCRIPTION_STATE_FILENAME = "state.json"
+SUBSCRIPTION_INITIAL_FILENAME = "initial.json"
 
 OP_UPSERT = "upsert"
 OP_DELETE = "delete"
@@ -159,6 +177,62 @@ class SearchResult(namedtuple("SearchResult", ["version", "hits"])):
 
     def doc_ids(self):
         return [h.doc_id for h in self.hits]
+
+
+class Document(namedtuple("Document", ["doc_id", "body"])):
+    """One entry of a subscription's initial document listing."""
+
+    __slots__ = ()
+
+
+class InitialListing(namedtuple("InitialListing", ["seq", "documents"])):
+    """A subscription's initial, self-contained snapshot.
+
+    ``seq`` is the commit sequence number the listing was taken at;
+    ``documents`` is a list of :class:`Document` objects giving the full
+    committed content (every live id and its body) at that sequence.
+    The same listing is returned on every reconnect with the same name
+    until the subscriber confirms having applied it.
+    """
+
+    __slots__ = ()
+
+    def doc_ids(self):
+        return [d.doc_id for d in self.documents]
+
+
+class Change(namedtuple("Change", ["doc_id", "body"])):
+    """One document change inside a change :class:`Batch`.
+
+    ``body`` is the new body text for an upsert, or ``None`` when the
+    document was deleted.  Within one batch, each changed id appears only
+    once, carrying its final outcome of that commit.
+    """
+
+    __slots__ = ()
+
+    @property
+    def deleted(self):
+        """True when this change is a deletion marker."""
+
+        return self.body is None
+
+
+class Batch(namedtuple("Batch", ["seq", "changes"])):
+    """One indivisible commit delivered to a subscription.
+
+    ``seq`` is the original commit sequence number; ``changes`` is a list
+    of :class:`Change` objects giving the complete outcome of that commit.
+    Batches are delivered in commit order and are never split, skipped or
+    merged with neighbouring commits.
+    """
+
+    __slots__ = ()
+
+    def as_dict(self):
+        """The batch as a ``{doc_id: body-or-None}`` final-state mapping."""
+
+        return {c.doc_id: c.body for c in self.changes}
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +512,60 @@ def _index_openable(gen_dir):
         return False
 
 
+def _validate_subscription_name(name):
+    """A subscription name must be a safe single path component."""
+
+    if not isinstance(name, str) or not name:
+        raise ValueError("subscription name must be a non-empty string")
+    if name in (".", "..") or os.sep in name or (os.altsep and os.altsep in name):
+        raise ValueError("invalid subscription name %r" % name)
+    if "/" in name or "\0" in name:
+        raise ValueError("invalid subscription name %r" % name)
+
+
+def _journal_filename(seq):
+    return JOURNAL_FILE_PREFIX + str(seq).zfill(JOURNAL_SEQ_WIDTH) + JOURNAL_FILE_SUFFIX
+
+
+def _journal_seq_of(filename):
+    """Parse a journal filename into its sequence number, else ``None``."""
+
+    if not (
+        filename.startswith(JOURNAL_FILE_PREFIX)
+        and filename.endswith(JOURNAL_FILE_SUFFIX)
+    ):
+        return None
+    middle = filename[
+        len(JOURNAL_FILE_PREFIX): len(filename) - len(JOURNAL_FILE_SUFFIX)
+    ]
+    if len(middle) != JOURNAL_SEQ_WIDTH or not middle.isdigit():
+        return None
+    return int(middle)
+
+
+def _journal_path(root, seq):
+    return os.path.join(root, JOURNAL_DIRNAME, _journal_filename(seq))
+
+
+def _read_json_file(path):
+    with open(path, "rb") as f:
+        return json.loads(f.read().decode("utf-8"))
+
+
+def _decode_batch_record(rec):
+    """Turn a stored batch record (WAL or journal JSON) into a Batch."""
+
+    changes = []
+    for op, doc_id, body in rec["ops"]:
+        if op == OP_UPSERT:
+            changes.append(Change(doc_id, body))
+        elif op == OP_DELETE:
+            changes.append(Change(doc_id, None))
+        else:  # pragma: no cover - defensive; writers only emit the two kinds
+            raise CorruptionError("unknown journal operation %r" % op)
+    return Batch(rec["seq"], changes)
+
+
 # Registry of libraries open in this process (root path -> Library), and of
 # live views (so a same-process reopen does not delete their snapshots).
 _registry_lock = threading.Lock()
@@ -561,6 +689,153 @@ class View(object):
 
 
 # ---------------------------------------------------------------------------
+# Named subscription
+# ---------------------------------------------------------------------------
+
+
+class Subscription(object):
+    """A durable, named change feed for one mirror site.
+
+    Obtain one with :meth:`Library.subscribe`.  A subscription starts with
+    an :class:`InitialListing`: a complete, self-contained snapshot of the
+    committed content at one sequence number.  Reconnecting with the same
+    name before the listing is confirmed returns the very same listing.
+    Once :meth:`confirm_initial` has been called, :meth:`read_batches`
+    returns the per-commit change batches that follow it, in commit order,
+    one indivisible :class:`Batch` per commit that actually changed a
+    document.
+
+    Progress is identified by sequence numbers and persisted at every
+    confirmation, so a process can close the library, reopen it and resume
+    exactly where it stopped.  Confirming an already-applied position never
+    moves the subscription backwards.
+    """
+
+    def __init__(self, lib, name):
+        self._lib = lib
+        self._name = name
+        self._closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _check_open(self):
+        if self._closed:
+            raise ClosedError("subscription %r is closed" % self._name)
+        self._lib._check_open()
+
+    @property
+    def name(self):
+        """The subscription's persistent name."""
+
+        return self._name
+
+    def _state(self):
+        self._check_open()
+        with self._lib._lock:
+            return self._lib._subscription_read_state(self._name)
+
+    @property
+    def seq(self):
+        """The sequence number the feed is pinned at.
+
+        Before the initial listing is confirmed this is the listing's
+        sequence number; afterwards it is the last sequence confirmed via
+        :meth:`confirm` (initially the same number).
+        """
+
+        return self._state()["confirmed_seq"]
+
+    @property
+    def initial_confirmed(self):
+        """Whether the initial listing has been applied and confirmed."""
+
+        return bool(self._state()["initial_confirmed"])
+
+    def initial_listing(self):
+        """Return this subscription's :class:`InitialListing`.
+
+        The same listing is returned every time until it is confirmed, even
+        across library close/reopen and intervening commits, merges and
+        checkpoints.
+        """
+
+        self._check_open()
+        with self._lib._lock:
+            return self._lib._subscription_initial_listing(self._name)
+
+    def confirm_initial(self):
+        """Record that the initial listing has been applied.
+
+        Idempotent: a second call is a no-op.  After this call the
+        subscription is positioned at the listing's sequence number and
+        change batches can be read from there onwards.
+        """
+
+        self._check_open()
+        with self._lib._lock:
+            self._lib._subscription_confirm_initial(self._name)
+
+    def read_batches(self, limit=None):
+        """Return the next change batches after the confirmed position.
+
+        Each returned :class:`Batch` is one whole commit with its original
+        sequence number; batches are returned in commit order and are never
+        split, skipped or merged.  Commits that only change search rules,
+        merge index segments or are empty produce no batch.  Returns an
+        empty list when no new document-changing commit exists yet; the
+        unread batches are kept and returned identically on the next call.
+
+        *limit*, if given, caps how many batches are returned (the oldest
+        ones first); the rest stay unread.
+        """
+
+        self._check_open()
+        with self._lib._lock:
+            return self._lib._subscription_read_batches(self._name, limit)
+
+    def confirm(self, seq):
+        """Record that every change up to and including *seq* is applied.
+
+        Confirming a sequence that is not ahead of the current position is
+        a no-op, so re-confirming applied work can never move the
+        subscription backwards.  Raises :class:`ValueError` if *seq* names
+        a commit the library does not know (beyond the last commit or a
+        batch already reclaimed by all subscribers -- which cannot happen
+        while this subscription still needs it).
+        """
+
+        self._check_open()
+        with self._lib._lock:
+            self._lib._subscription_confirm(self._name, seq)
+
+    def close(self):
+        """Close this read handle.
+
+        The durable subscription and its progress are kept; reopen it with
+        :meth:`Library.subscribe` using the same name.  Safe to call twice.
+        """
+
+        self._closed = True
+
+    def __repr__(self):
+        try:
+            state = self._state()
+            pos = state["confirmed_seq"]
+            initial = state["initial_confirmed"]
+        except Exception:
+            pos, initial = "?", "?"
+        return "Subscription(name=%r, seq=%r, initial_confirmed=%r)" % (
+            self._name,
+            pos,
+            initial,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Write batch helper
 # ---------------------------------------------------------------------------
 
@@ -659,6 +934,8 @@ class Library(object):
         _write_file_atomic(os.path.join(root, META_FILENAME), _encode_meta(meta))
         open(os.path.join(root, WAL_FILENAME), "ab").close()
         os.makedirs(os.path.join(root, SNAPSHOTS_DIRNAME), exist_ok=True)
+        os.makedirs(os.path.join(root, JOURNAL_DIRNAME), exist_ok=True)
+        os.makedirs(os.path.join(root, SUBSCRIPTIONS_DIRNAME), exist_ok=True)
         _fsync_dir(root)
         return cls(root)
 
@@ -712,6 +989,8 @@ class Library(object):
         _write_file_atomic(os.path.join(root, META_FILENAME), _encode_meta(meta))
         open(os.path.join(root, WAL_FILENAME), "ab").close()
         os.makedirs(os.path.join(root, SNAPSHOTS_DIRNAME), exist_ok=True)
+        os.makedirs(os.path.join(root, JOURNAL_DIRNAME), exist_ok=True)
+        os.makedirs(os.path.join(root, SUBSCRIPTIONS_DIRNAME), exist_ok=True)
         _fsync_dir(root)
         return cls(root)
 
@@ -761,6 +1040,174 @@ class Library(object):
         os.write(self._wal_fd, data)
         os.fsync(self._wal_fd)
 
+    # -- subscription journal and state --------------------------------------
+
+    def _journal_dir(self):
+        return os.path.join(self._root, JOURNAL_DIRNAME)
+
+    def _subscriptions_dir(self):
+        return os.path.join(self._root, SUBSCRIPTIONS_DIRNAME)
+
+    def _subscription_dir(self, name):
+        return os.path.join(self._subscriptions_dir(), name)
+
+    def _journal_append(self, seq, norm_ops):
+        """Durably store one document-changing commit in the journal."""
+
+        path = _journal_path(self._root, seq)
+        data = json.dumps(
+            {"seq": seq, "ops": norm_ops}, ensure_ascii=False
+        ).encode("utf-8")
+        _write_file_atomic(path, data)
+
+    def _subscription_state_path(self, name):
+        return os.path.join(
+            self._subscription_dir(name), SUBSCRIPTION_STATE_FILENAME
+        )
+
+    def _subscription_initial_path(self, name):
+        return os.path.join(
+            self._subscription_dir(name), SUBSCRIPTION_INITIAL_FILENAME
+        )
+
+    def _subscription_read_state(self, name):
+        path = self._subscription_state_path(name)
+        if not os.path.exists(path):
+            raise LibraryError("no subscription named %r" % name)
+        try:
+            state = _read_json_file(path)
+        except ValueError as e:
+            raise CorruptionError(
+                "unreadable subscription state %r: %s" % (path, e)
+            )
+        for key in ("name", "initial_seq", "confirmed_seq", "initial_confirmed"):
+            if key not in state:
+                raise CorruptionError(
+                    "malformed subscription state %r" % path
+                )
+        return state
+
+    def _subscription_write_state(self, name, state):
+        _write_file_atomic(
+            self._subscription_state_path(name),
+            json.dumps(state, ensure_ascii=False, indent=1).encode("utf-8"),
+        )
+
+    def _subscription_initial_listing(self, name):
+        state = self._subscription_read_state(name)
+        path = self._subscription_initial_path(name)
+        if not os.path.exists(path):
+            raise CorruptionError(
+                "initial listing of subscription %r is gone before confirmation"
+                % name
+            )
+        try:
+            payload = _read_json_file(path)
+        except ValueError as e:
+            raise CorruptionError("unreadable initial listing %r: %s" % (path, e))
+        documents = [Document(doc_id, body) for doc_id, body in payload["documents"]]
+        return InitialListing(payload["seq"], documents)
+
+    def _subscription_confirm_initial(self, name):
+        state = self._subscription_read_state(name)
+        if state["initial_confirmed"]:
+            return
+        state["initial_confirmed"] = True
+        state["confirmed_seq"] = state["initial_seq"]
+        self._subscription_write_state(name, state)
+
+    def _subscription_read_batches(self, name, limit):
+        state = self._subscription_read_state(name)
+        if not state["initial_confirmed"]:
+            raise LibraryError(
+                "subscription %r must confirm its initial listing first" % name
+            )
+        if limit is not None:
+            if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+                raise ValueError("limit must be a positive integer")
+        journal_dir = self._journal_dir()
+        if not os.path.isdir(journal_dir):
+            return []
+        seqs = sorted(
+            s for s in (_journal_seq_of(n) for n in os.listdir(journal_dir))
+            if s is not None
+        )
+        out = []
+        next_seq = state["confirmed_seq"] + 1
+        for seq in seqs:
+            if seq < next_seq:
+                continue
+            if seq != next_seq:
+                # A batch this feed still needs was reclaimed or lost: the
+                # delivered stream would have a hole, which must never be
+                # silently skipped.
+                raise CorruptionError(
+                    "journal batch %d missing for subscription %r"
+                    % (next_seq, name)
+                )
+            try:
+                rec = _read_json_file(_journal_path(self._root, seq))
+            except ValueError as e:
+                raise CorruptionError("unreadable journal batch %d: %s" % (seq, e))
+            out.append(_decode_batch_record(rec))
+            next_seq += 1
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def _subscription_confirm(self, name, seq):
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise ValueError("seq must be a non-negative integer")
+        state = self._subscription_read_state(name)
+        if not state["initial_confirmed"]:
+            raise LibraryError(
+                "subscription %r must confirm its initial listing first" % name
+            )
+        if seq <= state["confirmed_seq"]:
+            # Re-confirming applied work must never move progress backwards.
+            return
+        if seq > self._meta["seq"]:
+            raise ValueError(
+                "cannot confirm seq %d: last committed seq is %d"
+                % (seq, self._meta["seq"])
+            )
+        if not os.path.exists(_journal_path(self._root, seq)):
+            raise ValueError(
+                "cannot confirm seq %d: that batch is no longer available" % seq
+            )
+        state["confirmed_seq"] = seq
+        self._subscription_write_state(name, state)
+
+    def _all_subscription_states(self):
+        root = self._subscriptions_dir()
+        if not os.path.isdir(root):
+            return []
+        states = []
+        for name in os.listdir(root):
+            state_path = os.path.join(root, name, SUBSCRIPTION_STATE_FILENAME)
+            if not os.path.exists(state_path):
+                continue
+            try:
+                state = _read_json_file(state_path)
+            except ValueError as e:
+                raise CorruptionError(
+                    "unreadable subscription state %r: %s" % (state_path, e)
+                )
+            states.append(state)
+        return states
+
+    def _subscription_watermark(self):
+        """The lowest confirmed sequence across all registered subscriptions.
+
+        History up to and including the watermark is safe to reclaim;
+        returns ``None`` when there are no registered subscriptions.
+        """
+
+        states = self._all_subscription_states()
+        if not states:
+            return None
+        return min(s["confirmed_seq"] for s in states)
+
     # -- writes --------------------------------------------------------------
 
     def commit(self, ops):
@@ -786,6 +1233,11 @@ class Library(object):
             self._wal_append(
                 {"type": "batch", "seq": seq, "gen": meta["gen"], "ops": norm_ops}
             )
+            # Persist the change into the durable subscription journal
+            # before the index write: a crash between the two leaves the
+            # journal entry recoverable from the WAL on reopen, while a
+            # batch missing here could never be delivered to a mirror.
+            self._journal_append(seq, norm_ops)
             if self._test_hook is not None:
                 self._test_hook("batch_wal_written")
             _write_to_index(
@@ -846,6 +1298,94 @@ class Library(object):
         view = View(snap_path, ix, searcher, version, seq, id_field, body_field)
         _live_views.add(view)
         return view
+
+    # -- named subscriptions --------------------------------------------------
+
+    def subscribe(self, name):
+        """Open (or resume) a durable named change subscription.
+
+        A new subscription receives an :class:`InitialListing` -- the full
+        committed content at the current commit, pinned to that sequence
+        number -- which can be read slowly while the central library keeps
+        accepting commits.  Reconnecting with the same *name* before the
+        listing is confirmed returns the same listing; after
+        :meth:`Subscription.confirm_initial`, the same handle resumes
+        reading per-commit change batches from the pinned sequence onwards.
+
+        Subscriptions are independent: two names may be initialized at two
+        different commits, each confirms its own continuous prefix, and one
+        subscription pausing does not block any other one.
+        """
+
+        _validate_subscription_name(name)
+        with self._lock:
+            self._check_open()
+            sub_dir = self._subscription_dir(name)
+            state_path = self._subscription_state_path(name)
+            if os.path.exists(state_path):
+                return Subscription(self, name)
+
+            os.makedirs(sub_dir, exist_ok=True)
+            meta = self._meta
+            seq = meta["seq"]
+            id_field = meta["id_field"]
+            body_field = meta["body_field"]
+
+            # Pin the current generation with a hard-link snapshot (the same
+            # mechanism read views use): the listing is built from immutable
+            # segment files, so later commits, segment merges and even
+            # generation deletion cannot change what this subscription got.
+            snap_path = os.path.join(
+                self._subscriptions_dir(),
+                "snap_" + uuid.uuid4().hex + "_" + name,
+            )
+            _copy_tree_hardlink(self._gen_dir(), snap_path)
+            try:
+                snap_ix = windex.open_dir(snap_path)
+                searcher = snap_ix.searcher()
+                try:
+                    documents = [
+                        (stored[id_field], stored[body_field])
+                        for stored in sorted(
+                            searcher.documents(), key=lambda d: d[id_field]
+                        )
+                    ]
+                finally:
+                    searcher.close()
+            finally:
+                shutil.rmtree(snap_path, ignore_errors=True)
+
+            _write_file_atomic(
+                self._subscription_initial_path(name),
+                json.dumps(
+                    {"seq": seq, "documents": documents}, ensure_ascii=False
+                ).encode("utf-8"),
+            )
+            state = {
+                "name": name,
+                "initial_seq": seq,
+                # Before the listing is confirmed the feed position is the
+                # listing itself; no change batch is delivered yet.
+                "confirmed_seq": seq,
+                "initial_confirmed": False,
+            }
+            self._subscription_write_state(name, state)
+            return Subscription(self, name)
+
+    def drop_subscription(self, name):
+        """Permanently remove a subscription and its retained feed state.
+
+        After this call the name is unknown; a later :meth:`subscribe` with
+        it starts a fresh initial listing at the current commit.  Dropping
+        an unknown name is a no-op.
+        """
+
+        _validate_subscription_name(name)
+        with self._lock:
+            self._check_open()
+            sub_dir = self._subscription_dir(name)
+            if os.path.isdir(sub_dir):
+                shutil.rmtree(sub_dir, ignore_errors=True)
 
     # -- rule version switch -------------------------------------------------
 
@@ -1016,10 +1556,47 @@ class Library(object):
             _fsync_dir(self._gen_dir())
 
     def checkpoint(self):
-        """Truncate the write-ahead log once the meta state covers it."""
+        """Reclaim history every registered subscription has confirmed.
+
+        The change-journal batches and initial listings whose sequence is at
+        or below the minimum confirmed position of all subscriptions are
+        deleted, releasing the disk they occupy; batches a lagging
+        subscription still needs are retained.  The write-ahead log is then
+        truncated, as the durable meta state plus the surviving journal
+        cover everything still outstanding.
+        """
 
         with self._lock:
             self._check_open()
+            watermark = self._subscription_watermark()
+            if watermark is not None:
+                journal_dir = self._journal_dir()
+                if os.path.isdir(journal_dir):
+                    for fname in os.listdir(journal_dir):
+                        seq = _journal_seq_of(fname)
+                        if seq is not None and seq <= watermark:
+                            try:
+                                os.remove(os.path.join(journal_dir, fname))
+                            except OSError:
+                                pass
+                # A confirmed initial listing is part of the same reclaimable
+                # prefix; an unconfirmed one must survive every checkpoint.
+                for state in self._all_subscription_states():
+                    if state["initial_confirmed"]:
+                        initial_path = os.path.join(
+                            self._subscription_dir(state["name"]),
+                            SUBSCRIPTION_INITIAL_FILENAME,
+                        )
+                        if os.path.exists(initial_path):
+                            try:
+                                os.remove(initial_path)
+                            except OSError:
+                                pass
+                dirfd = os.open(self._root, os.O_RDONLY)
+                try:
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
             os.ftruncate(self._wal_fd, 0)
             os.fsync(self._wal_fd)
 
@@ -1195,6 +1772,8 @@ class Library(object):
                 if os.path.isdir(path) and path not in live_paths:
                     shutil.rmtree(path, ignore_errors=True)
 
+        self._recover_subscriptions(records)
+
         # The WAL is now fully reflected in meta; start it afresh.
         self._wal_fd = os.open(wal_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         os.ftruncate(self._wal_fd, 0)
@@ -1207,6 +1786,136 @@ class Library(object):
 
         with _registry_lock:
             _open_libraries[root] = self
+
+    def _recover_subscriptions(self, wal_records):
+        """Reconcile the change journal and subscription state with recovery.
+
+        The replayed WAL determines the recovered library's one commit
+        history, ending at ``meta.seq``.  Every deliverable journal batch
+        must belong to that same history:
+
+        * a batch whose WAL record survived but whose journal write did not
+          is rebuilt from the WAL (journal writes are atomic temp+rename,
+          so a partial file can never be mistaken for a batch),
+        * a journal batch beyond the recovered last commit is removed --
+          its commit never made it into the recovered history,
+        * the remaining batches are checked for one continuous prefix,
+        * half-created subscriptions and crashed initial-listing snapshots
+          are removed, and every surviving subscription is checked against
+          the journal so no feed points at a hole.
+        """
+
+        root = self._root
+        meta = self._meta
+        final_seq = meta["seq"]
+        os.makedirs(self._journal_dir(), exist_ok=True)
+        os.makedirs(self._subscriptions_dir(), exist_ok=True)
+
+        # Rebuild any journal entry that the WAL confirms but the journal
+        # lost to a crash between the two writes.
+        wal_batches = {
+            rec["seq"]: rec["ops"]
+            for rec in wal_records
+            if rec["type"] == "batch" and rec["seq"] <= final_seq
+        }
+        journal_dir = self._journal_dir()
+        journal_seqs = set()
+        for fname in os.listdir(journal_dir):
+            seq = _journal_seq_of(fname)
+            if seq is None:
+                # Temp files of an interrupted atomic write.
+                try:
+                    os.remove(os.path.join(journal_dir, fname))
+                except OSError:
+                    pass
+                continue
+            if seq > final_seq:
+                # The commit this batch belonged to did not survive.
+                try:
+                    os.remove(os.path.join(journal_dir, fname))
+                except OSError:
+                    pass
+                continue
+            journal_seqs.add(seq)
+        for seq, ops in wal_batches.items():
+            if seq not in journal_seqs:
+                _write_file_atomic(_journal_path(root, seq),
+                                   json.dumps({"seq": seq, "ops": ops},
+                                              ensure_ascii=False).encode("utf-8"))
+                journal_seqs.add(seq)
+
+        # The surviving journal must be one continuous prefix of the commit
+        # history ending no later than the recovered last commit.
+        surviving = sorted(journal_seqs)
+        if surviving:
+            expected = surviving[0]
+            for seq in surviving:
+                if seq != expected:
+                    raise CorruptionError(
+                        "change journal has a hole: expected batch %d, found %d"
+                        % (expected, seq)
+                    )
+                expected += 1
+                try:
+                    _read_json_file(_journal_path(root, seq))
+                except ValueError as e:
+                    raise CorruptionError(
+                        "unreadable journal batch %d: %s" % (seq, e)
+                    )
+
+        # Clean up subscriptions that died while being created, and any
+        # hard-link snapshot left by a crash during initial-listing build.
+        subs_root = self._subscriptions_dir()
+        for name in os.listdir(subs_root):
+            path = os.path.join(subs_root, name)
+            if not os.path.isdir(path):
+                continue
+            if name.startswith("snap_"):
+                shutil.rmtree(path, ignore_errors=True)
+                continue
+            state_path = os.path.join(path, SUBSCRIPTION_STATE_FILENAME)
+            if not os.path.exists(state_path):
+                # Subscription registration never completed atomically.
+                shutil.rmtree(path, ignore_errors=True)
+                continue
+            try:
+                state = _read_json_file(state_path)
+            except ValueError as e:
+                raise CorruptionError(
+                    "unreadable subscription state %r: %s" % (state_path, e)
+                )
+            for key in ("name", "initial_seq", "confirmed_seq",
+                        "initial_confirmed"):
+                if key not in state:
+                    raise CorruptionError(
+                        "malformed subscription state %r" % state_path
+                    )
+            if not state["initial_confirmed"]:
+                initial_path = os.path.join(path, SUBSCRIPTION_INITIAL_FILENAME)
+                if not os.path.exists(initial_path):
+                    raise CorruptionError(
+                        "subscription %r lost its unconfirmed initial listing"
+                        % name
+                    )
+                try:
+                    listing = _read_json_file(initial_path)
+                except ValueError as e:
+                    raise CorruptionError(
+                        "unreadable initial listing %r: %s" % (initial_path, e)
+                    )
+                if listing.get("seq") != state["initial_seq"]:
+                    raise CorruptionError(
+                        "initial listing of subscription %r is mismatched" % name
+                    )
+            elif state["confirmed_seq"] < final_seq:
+                # A streaming feed must be able to fetch every batch after
+                # its confirmed position from this same history.
+                needed = state["confirmed_seq"] + 1
+                if needed not in journal_seqs:
+                    raise CorruptionError(
+                        "subscription %r needs batch %d which the recovered "
+                        "journal does not contain" % (name, needed)
+                    )
 
     # -- dunder ----------------------------------------------------------------
 

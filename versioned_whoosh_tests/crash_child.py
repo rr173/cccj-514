@@ -107,6 +107,41 @@ def main():
         lib.add("doc5", "body number 5 meter")
         os._exit(1)
 
+    elif MODE == "subscription_journal_crash":
+        # Die after the WAL record and the durable subscription journal
+        # entry are written but before the index/meta commit: recovery must
+        # rebuild the index from the WAL and the feed must still deliver the
+        # batch, on the same commit history.
+        lib = Library.create(ROOT, StandardAnalyzer(), version="v1-split")
+        lib.add("a", "first body")
+        sub = lib.subscribe("station")
+        sub.confirm_initial()
+
+        def hook(phase):
+            if phase == "batch_wal_written":
+                os._exit(1)
+
+        lib._test_hook = hook
+        lib.update("a", "second body meter")
+        os._exit(0)  # not reached
+
+    elif MODE == "subscription_progress_crash":
+        # Confirm subscription progress and one unconfirmed batch, leave a
+        # half-created subscription directory behind, then die without
+        # closing: confirmed progress and the unconfirmed batch must both
+        # survive reopening.
+        lib = Library.create(ROOT, StandardAnalyzer(), version="v1-split")
+        lib.add("a", "a0 meter")
+        sub = lib.subscribe("station")
+        sub.confirm_initial()
+        lib.add("b", "b0 meter")
+        for batch in sub.read_batches():
+            sub.confirm(batch.seq)
+        lib.delete("b")
+        os.makedirs(os.path.join(ROOT, "subscriptions", "halfabort"))
+        os.makedirs(os.path.join(ROOT, "subscriptions", "snap_deadbeef_station"))
+        os._exit(1)
+
     else:
         raise SystemExit("unknown mode %r" % MODE)
 
